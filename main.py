@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TELEGRAM FORWARDER - FINAL SAVED MESSAGES BUILD
+TELEGRAM FORWARDER - FINAL LOCKED CHANNEL ID BUILD
 """
 
 import asyncio
 import json
 import logging
 import os
-import re
-import signal
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,9 +15,9 @@ from pathlib import Path
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.types import (
-    MessageMediaDocument, MessageMediaPhoto, DocumentAttributeFilename,
+    MessageMediaDocument, DocumentAttributeFilename,
 )
-from telethon.errors import FloodWaitError, RPCError
+from telethon.errors import FloodWaitError
 
 # ================================================================
 # CONFIG
@@ -33,7 +31,8 @@ SESSION_STRING = '1BVtsOJYBuxd0PJ6fyF6zsCyM-coXv0N5PY7yIINvv6EvahJsfeBGgIYWQ-cHr
 CONTROL_BOT_TOKEN = '8904895394:AAGM0yqOQVQwaNmMqldk5Sb_TL0R882m7EI'
 TARGET_BOT_USERNAME = 'xboxkaizencheckerbot'
 
-SOURCE_CHANNEL_USERNAME = 'MeowLeakRepost'
+# HARDCODED CHANNEL ID (-100 prefix)
+SOURCE_CHANNEL_ID = -1004477855734
 
 MAX_SIZE_BYTES = 50 * 1024 * 1024
 POLL_INTERVAL  = 10
@@ -126,7 +125,7 @@ SOURCE_ENTITY = None
 TARGET_ENTITY = None
 
 # ================================================================
-# FORWARD FUNCTION (via Saved Messages)
+# FORWARD FUNCTION (Saved Messages Hop)
 # ================================================================
 
 async def forward_txt(msg, tag="live"):
@@ -144,7 +143,7 @@ async def forward_txt(msg, tag="live"):
         return
 
     if not TARGET_ENTITY:
-        log.error("Target entity not resolved yet. Cannot forward.")
+        log.error("Target entity not resolved. Cannot forward.")
         return
 
     try:
@@ -182,11 +181,13 @@ async def forward_txt(msg, tag="live"):
 # LIVE HANDLER & POLLER
 # ================================================================
 
-@user_client.on(events.NewMessage(chats=SOURCE_CHANNEL_USERNAME))
+@user_client.on(events.NewMessage())
 async def on_new_message(event):
     try:
-        if event.media:
-            await forward_txt(event.message, tag="live")
+        # Check if the message is from our specific source channel
+        if event.chat_id == SOURCE_CHANNEL_ID:
+            if event.media:
+                await forward_txt(event.message, tag="live")
     except Exception as e:
         log.error(f"Live handler error: {e}")
 
@@ -216,7 +217,7 @@ async def on_command(event):
             await event.reply(
                 f"**STATUS**\n"
                 f"Forwarding: **{status}**\n"
-                f"Source: @{SOURCE_CHANNEL_USERNAME}\n"
+                f"Source ID: `{SOURCE_CHANNEL_ID}`\n"
                 f"Target: @{TARGET_BOT_USERNAME}\n"
                 f"Forwarded: {STATE['forwarded_count']} files\n"
                 f"Seen files: {len(STATE['seen_file_ids'])}\n"
@@ -238,20 +239,13 @@ async def on_command(event):
             await event.reply("Bot is running continuously.")
         elif cmd == "test":
             await event.reply("🔍 Looking for your test.txt in bot DM...")
-            # Scan bot DM for a txt file
             found = False
             async for msg in bot_client.iter_messages(event.chat_id, limit=20):
                 if msg.document and is_valid_txt(msg):
                     await event.reply("✅ Found test.txt. Forwarding via Saved Messages...")
-                    # Hop 1: Bot DM -> Saved Messages (via Userbot)
-                    # We need to download and re-upload because bot can't forward its own DM to userbot easily.
-                    # Actually, userbot can just copy it.
                     try:
-                        # Download from bot DM
                         file_path = await bot_client.download_media(msg)
-                        # Upload to Saved Messages
                         saved_msg = await user_client.send_file("me", file_path)
-                        # Forward to Target
                         await user_client.forward_messages(
                             entity=TARGET_ENTITY,
                             messages=saved_msg.id,
@@ -262,7 +256,7 @@ async def on_command(event):
                         found = True
                         break
                     except Exception as e:
-                        await event.reply(f"❌ Test failed during hop: {e}")
+                        await event.reply(f"❌ Test failed: {e}")
                         found = True
                         break
             
@@ -283,13 +277,13 @@ async def startup():
     me = await user_client.get_me()
     log.info(f"Userbot logged in as: {me.first_name} (ID: {me.id})")
 
-    # Resolve Source Channel
+    # Resolve Source Channel by ID
     global SOURCE_ENTITY
     try:
-        SOURCE_ENTITY = await user_client.get_entity(SOURCE_CHANNEL_USERNAME)
-        log.info(f"Source resolved: '{SOURCE_ENTITY.title}' (@{SOURCE_CHANNEL_USERNAME})")
+        SOURCE_ENTITY = await user_client.get_entity(SOURCE_CHANNEL_ID)
+        log.info(f"Source resolved: '{SOURCE_ENTITY.title}' (ID: {SOURCE_ENTITY.id})")
     except Exception as e:
-        log.error(f"Failed to resolve source channel @{SOURCE_CHANNEL_USERNAME}: {e}")
+        log.error(f"Failed to resolve source channel {SOURCE_CHANNEL_ID}: {e}")
 
     # Resolve Target Bot
     global TARGET_ENTITY
@@ -299,7 +293,6 @@ async def startup():
         log.info(f"Target resolved: @{TARGET_BOT_USERNAME} (ID: {TARGET_ENTITY.id})")
     except Exception as e:
         log.error(f"Failed to resolve target bot @{TARGET_BOT_USERNAME}: {e}")
-        log.warning("Will retry resolution in background...")
 
     # Start Control Bot
     log.info("Starting control bot...")
@@ -311,7 +304,7 @@ async def startup():
     try:
         await bot_client.send_message(
             me.id,
-            f"**FORWARDER ONLINE**\nSource: @{SOURCE_CHANNEL_USERNAME}\nTarget: @{TARGET_BOT_USERNAME}\nStatus: {'ON' if STATE['forwarding_enabled'] else 'OFF'}"
+            f"**FORWARDER ONLINE**\nSource ID: `{SOURCE_CHANNEL_ID}`\nTarget: @{TARGET_BOT_USERNAME}\nStatus: {'ON' if STATE['forwarding_enabled'] else 'OFF'}"
         )
     except Exception:
         pass
