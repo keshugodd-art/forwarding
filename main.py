@@ -23,7 +23,7 @@ from telethon.errors import FloodWaitError, RPCError
 from telethon.utils import get_peer_id
 
 # ================================================================
-# CONFIG - EXACT FROM PROMPT 1
+# CONFIG
 # ================================================================
 
 API_ID   = 37897922
@@ -32,7 +32,7 @@ API_HASH = '6761ebe743a7389115a99af249cbbae6'
 SESSION_STRING = '1BVtsOJYBuxd0PJ6fyF6zsCyM-coXv0N5PY7yIINvv6EvahJsfeBGgIYWQ-cHrhu9A1txsqJcCRgm4WosrB9fHzRfY2geo5D_7-G8BJBEdqka4YqnKXxpabj4HeGjnbRtiQshucIV6yeFjN_lK0Kr2iOByPc0BRNz1FdLRpXbAG_10cau1o11BRQpneGYsrvY9r6-O8q3So7MOIqh-fzJ47-QR7oaRZ3o8yB2ShFXo7mG0Bmv1eIqbMGODgvYZYqCJD55vDyuAEckWZLkNrl0mohBRe5uyLxMDc5NfRdoR-y9lEVoysT2PP0RRsoQf53qIAuCSTgJaH1c6dPK-OOxr3fZ9o4s1t8='
 
 CONTROL_BOT_TOKEN = '8904895394:AAGM0yqOQVQwaNmMqldk5Sb_TL0R882m7EI'
-TARGET_BOT_ID     = 9166293038
+TARGET_BOT_USERNAME = 'xboxkaizencheckerbot' # Resolved from your logs
 
 SOURCE_CHANNEL_USERNAME = 'MeowLeakRepost'
 
@@ -97,17 +97,14 @@ def is_seen(file_id: str) -> bool:
 # ================================================================
 
 def is_valid_txt(msg) -> bool:
-    """Checks if message is a .txt file and under 50MB."""
     if not isinstance(msg.media, MessageMediaDocument) or not msg.media.document:
         return False
     
     doc = msg.media.document
     
-    # 1. Check size limit (< 50MB)
     if doc.size > MAX_SIZE_BYTES:
         return False
         
-    # 2. Check extension and mime type
     file_name = ""
     for attr in doc.attributes:
         if isinstance(attr, DocumentAttributeFilename):
@@ -116,7 +113,6 @@ def is_valid_txt(msg) -> bool:
             
     mime = getattr(doc, "mime_type", "") or ""
     
-    # Must end with .txt OR be text/plain
     if not (file_name.lower().endswith(".txt") or mime == "text/plain"):
         return False
         
@@ -150,6 +146,10 @@ async def forward_txt(msg, tag="live"):
         log.info(f"[{tag}] Skip: Already forwarded (ID: {file_id})")
         return
 
+    if not TARGET_ENTITY:
+        log.error("Target entity not resolved yet. Cannot forward.")
+        return
+
     try:
         await user_client.forward_messages(
             entity=TARGET_ENTITY,
@@ -161,7 +161,6 @@ async def forward_txt(msg, tag="live"):
         STATE["forwarded_count"] += 1
         STATE["last_forward_ts"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         
-        # Get filename for state
         fname = "unknown.txt"
         for attr in doc.attributes:
             if isinstance(attr, DocumentAttributeFilename):
@@ -217,7 +216,7 @@ async def on_command(event):
                 f"**STATUS**\n"
                 f"Forwarding: **{status}**\n"
                 f"Source: @{SOURCE_CHANNEL_USERNAME}\n"
-                f"Target Bot ID: `{TARGET_BOT_ID}`\n"
+                f"Target: @{TARGET_BOT_USERNAME}\n"
                 f"Forwarded: {STATE['forwarded_count']} files\n"
                 f"Seen files: {len(STATE['seen_file_ids'])}\n"
                 f"Last File: {STATE['last_forward_name'] or 'None'}"
@@ -258,19 +257,19 @@ async def startup():
         log.info(f"Source resolved: '{SOURCE_ENTITY.title}' (@{SOURCE_CHANNEL_USERNAME})")
     except Exception as e:
         log.error(f"Failed to resolve source channel @{SOURCE_CHANNEL_USERNAME}: {e}")
-        sys.exit(1)
 
     # Resolve Target Bot
     global TARGET_ENTITY
     try:
-        # Send /start to ensure dialog exists
-        await user_client.send_message(TARGET_BOT_ID, "/start")
-        await asyncio.sleep(1)
-        TARGET_ENTITY = await user_client.get_entity(TARGET_BOT_ID)
-        log.info(f"Target resolved: ID {TARGET_BOT_ID}")
+        # Get dialogs first to populate cache
+        await user_client.get_dialogs()
+        
+        # Use the username
+        TARGET_ENTITY = await user_client.get_entity(TARGET_BOT_USERNAME)
+        log.info(f"Target resolved: @{TARGET_BOT_USERNAME} (ID: {TARGET_ENTITY.id})")
     except Exception as e:
-        log.error(f"Failed to resolve target bot {TARGET_BOT_ID}: {e}")
-        sys.exit(1)
+        log.error(f"Failed to resolve target bot @{TARGET_BOT_USERNAME}: {e}")
+        log.warning("Will retry resolution in background...")
 
     # Start Control Bot
     log.info("Starting control bot...")
@@ -282,19 +281,34 @@ async def startup():
     try:
         await bot_client.send_message(
             me.id,
-            f"**FORWARDER ONLINE**\nSource: @{SOURCE_CHANNEL_USERNAME}\nTarget: {TARGET_BOT_ID}\nStatus: {'ON' if STATE['forwarding_enabled'] else 'OFF'}"
+            f"**FORWARDER ONLINE**\nSource: @{SOURCE_CHANNEL_USERNAME}\nTarget: @{TARGET_BOT_USERNAME}\nStatus: {'ON' if STATE['forwarding_enabled'] else 'OFF'}"
         )
     except Exception:
         pass
 
 async def main():
     await startup()
+    
+    # Target Resolution Retry Loop
+    async def target_retry_loop():
+        global TARGET_ENTITY
+        while not TARGET_ENTITY:
+            await asyncio.sleep(10)
+            try:
+                TARGET_ENTITY = await user_client.get_entity(TARGET_BOT_USERNAME)
+                log.info(f"Target resolved on retry: @{TARGET_BOT_USERNAME} (ID: {TARGET_ENTITY.id})")
+            except Exception:
+                pass
+
     loop_task = asyncio.create_task(poll_loop())
+    retry_task = asyncio.create_task(target_retry_loop())
+    
     log.info("All systems running.")
     await asyncio.gather(
         user_client.run_until_disconnected(),
         bot_client.run_until_disconnected(),
         loop_task,
+        retry_task
     )
 
 if __name__ == "__main__":
