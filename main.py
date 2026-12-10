@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TELEGRAM FORWARDER - FINAL LOCKED BUILD
+TELEGRAM FORWARDER - FINAL SAVED MESSAGES BUILD
 """
 
 import asyncio
@@ -20,7 +20,6 @@ from telethon.tl.types import (
     MessageMediaDocument, MessageMediaPhoto, DocumentAttributeFilename,
 )
 from telethon.errors import FloodWaitError, RPCError
-from telethon.utils import get_peer_id
 
 # ================================================================
 # CONFIG
@@ -32,7 +31,7 @@ API_HASH = '6761ebe743a7389115a99af249cbbae6'
 SESSION_STRING = '1BVtsOJYBuxd0PJ6fyF6zsCyM-coXv0N5PY7yIINvv6EvahJsfeBGgIYWQ-cHrhu9A1txsqJcCRgm4WosrB9fHzRfY2geo5D_7-G8BJBEdqka4YqnKXxpabj4HeGjnbRtiQshucIV6yeFjN_lK0Kr2iOByPc0BRNz1FdLRpXbAG_10cau1o11BRQpneGYsrvY9r6-O8q3So7MOIqh-fzJ47-QR7oaRZ3o8yB2ShFXo7mG0Bmv1eIqbMGODgvYZYqCJD55vDyuAEckWZLkNrl0mohBRe5uyLxMDc5NfRdoR-y9lEVoysT2PP0RRsoQf53qIAuCSTgJaH1c6dPK-OOxr3fZ9o4s1t8='
 
 CONTROL_BOT_TOKEN = '8904895394:AAGM0yqOQVQwaNmMqldk5Sb_TL0R882m7EI'
-TARGET_BOT_USERNAME = 'xboxkaizencheckerbot' # Resolved from your logs
+TARGET_BOT_USERNAME = 'xboxkaizencheckerbot'
 
 SOURCE_CHANNEL_USERNAME = 'MeowLeakRepost'
 
@@ -52,7 +51,7 @@ logging.basicConfig(
 log = logging.getLogger("forwarder")
 
 # ================================================================
-# STATE (Deduplication)
+# STATE
 # ================================================================
 
 DEFAULT_STATE = {
@@ -101,7 +100,6 @@ def is_valid_txt(msg) -> bool:
         return False
     
     doc = msg.media.document
-    
     if doc.size > MAX_SIZE_BYTES:
         return False
         
@@ -112,7 +110,6 @@ def is_valid_txt(msg) -> bool:
             break
             
     mime = getattr(doc, "mime_type", "") or ""
-    
     if not (file_name.lower().endswith(".txt") or mime == "text/plain"):
         return False
         
@@ -129,7 +126,7 @@ SOURCE_ENTITY = None
 TARGET_ENTITY = None
 
 # ================================================================
-# FORWARD FUNCTION
+# FORWARD FUNCTION (via Saved Messages)
 # ================================================================
 
 async def forward_txt(msg, tag="live"):
@@ -151,10 +148,14 @@ async def forward_txt(msg, tag="live"):
         return
 
     try:
+        # 1. Send to Saved Messages
+        saved_msg = await user_client.send_message("me", msg)
+        
+        # 2. Forward from Saved Messages to Target Bot
         await user_client.forward_messages(
             entity=TARGET_ENTITY,
-            messages=msg.id,
-            from_peer=SOURCE_ENTITY
+            messages=saved_msg.id,
+            from_peer="me"
         )
         
         mark_seen(file_id)
@@ -167,9 +168,9 @@ async def forward_txt(msg, tag="live"):
                 fname = attr.file_name
                 break
         STATE["last_forward_name"] = fname
-        
         save_state(STATE)
-        log.info(f"✅ [{tag}] FORWARDED: {fname} ({doc.size/1024:.1f}KB)")
+        
+        log.info(f"✅ [{tag}] FORWARDED: {fname} ({doc.size/1024:.1f}KB) via Saved Messages")
         
     except FloodWaitError as e:
         log.warning(f"FloodWait: Sleeping {e.seconds}s")
@@ -234,9 +235,41 @@ async def on_command(event):
             save_state(STATE)
             await event.reply("Dedupe database cleared.")
         elif cmd == "restart":
-            await event.reply("Bot is running continuously. No restart needed.")
+            await event.reply("Bot is running continuously.")
+        elif cmd == "test":
+            await event.reply("🔍 Looking for your test.txt in bot DM...")
+            # Scan bot DM for a txt file
+            found = False
+            async for msg in bot_client.iter_messages(event.chat_id, limit=20):
+                if msg.document and is_valid_txt(msg):
+                    await event.reply("✅ Found test.txt. Forwarding via Saved Messages...")
+                    # Hop 1: Bot DM -> Saved Messages (via Userbot)
+                    # We need to download and re-upload because bot can't forward its own DM to userbot easily.
+                    # Actually, userbot can just copy it.
+                    try:
+                        # Download from bot DM
+                        file_path = await bot_client.download_media(msg)
+                        # Upload to Saved Messages
+                        saved_msg = await user_client.send_file("me", file_path)
+                        # Forward to Target
+                        await user_client.forward_messages(
+                            entity=TARGET_ENTITY,
+                            messages=saved_msg.id,
+                            from_peer="me"
+                        )
+                        await event.reply("✅ Test successful! File forwarded to target bot.")
+                        os.remove(file_path)
+                        found = True
+                        break
+                    except Exception as e:
+                        await event.reply(f"❌ Test failed during hop: {e}")
+                        found = True
+                        break
+            
+            if not found:
+                await event.reply("❌ No .txt file found in recent bot DMs. Drop a test.txt here and try again.")
         elif cmd == "help":
-            await event.reply("Commands: /status /on /off /purge /restart /help")
+            await event.reply("Commands: /status /on /off /purge /restart /test /help")
     except Exception as e:
         log.error(f"Command error: {e}")
 
@@ -261,10 +294,7 @@ async def startup():
     # Resolve Target Bot
     global TARGET_ENTITY
     try:
-        # Get dialogs first to populate cache
         await user_client.get_dialogs()
-        
-        # Use the username
         TARGET_ENTITY = await user_client.get_entity(TARGET_BOT_USERNAME)
         log.info(f"Target resolved: @{TARGET_BOT_USERNAME} (ID: {TARGET_ENTITY.id})")
     except Exception as e:
@@ -289,7 +319,6 @@ async def startup():
 async def main():
     await startup()
     
-    # Target Resolution Retry Loop
     async def target_retry_loop():
         global TARGET_ENTITY
         while not TARGET_ENTITY:
