@@ -1,414 +1,276 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TELEGRAM FORWARDER - GOD TIER DEBUG BUILD
+TELEGRAM FORWARDER - FINAL DEPLOYMENT
+Control panel + robust MIME-based scanner forwarding to CHECKER BOT ID.
 """
 
-import asyncio
-import json
-import logging
-import os
-import re
-import signal
 import sys
-from datetime import datetime, timezone
+import os
+import asyncio
+import sqlite3
+import random
+import logging
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from telethon import TelegramClient, events
-from telethon.sessions import StringSession
-from telethon.tl.types import (
-    MessageMediaDocument, MessageMediaPhoto, DocumentAttributeFilename,
-)
-from telethon.errors import FloodWaitError, RPCError
-from telethon.utils import get_peer_id
+sys.stdout.reconfigure(line_buffering=True)
+sys.stderr.reconfigure(line_buffering=True)
 
-# ================================================================
-# CONFIG
-# ================================================================
+# ========== INSTALL TELETHON ==========
+try:
+    from telethon import TelegramClient, events
+    from telethon.sessions import StringSession
+    from telethon.tl.types import DocumentAttributeFilename
+    from telethon.errors import FloodWaitError
+except ImportError:
+    import subprocess
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "telethon", "--quiet"])
+    from telethon import TelegramClient, events
+    from telethon.sessions import StringSession
+    from telethon.tl.types import DocumentAttributeFilename
+    from telethon.errors import FloodWaitError
 
-API_ID   = int(os.getenv("API_ID",   "37897922"))
-API_HASH = os.getenv("API_HASH",     "6761ebe743a7389115a99af249cbbae6")
+# ========== CONFIG ==========
+API_ID = 2040
+API_HASH = 'b18441a1ff607e10a989891a5462e627'
 
-SESSION_STRING = os.getenv(
-    "SESSION_STRING",
-    "1BVtsOJYBuxd0PJ6fyF6zsCyM-coXv0N5PY7yIINvv6EvahJsfeBGgIYWQ-cHrhu9A1txsqJcCRgm4WosrB9fHzRfY2geo5D_7-G8BJBEdqka4YqnKXxpabj4HeGjnbRtiQshucIV6yeFjN_lK0Kr2iOByPc0BRNz1FdLRpXbAG_10cau1o11BRQpneGYsrvY9r6-O8q3So7MOIqh-fzJ47-QR7oaRZ3o8yB2ShFXo7mG0Bmv1eIqbMGODgvYZYqCJD55vDyuAEckWZLkNrl0mohBRe5uyLxMDc5NfRdoR-y9lEVoysT2PP0RRsoQf53qIAuCSTgJaH1c6dPK-OOxr3fZ9o4s1t8="
-)
+SESSION_STRING = '1BVtsOJYBu5e3_w2tzyQKDivSrxpr_tl4EdFbl4aYy2Y6JNdha62NHJrXi4K5VjSR3wEte_bKK67XIuAIckXGN4z3KtFPlXcr3cX0-AHSYyCixqz7P7uNw2Tmil4keLyVSkgDHFr7rQDxuGol9K2AYUyMDjRvCAaWIZTJQ_1t4Jlcn1pJGDfcS2fcpNTpGrsURCPHGSIs61RsO8JvFb2u3xty_-qoqtSkBnTq6Dc0bWM60FzT4Vg1UsdfgoLEqjaENqqRaDk0QB07v6yEPNA49BB1UP6Bm1hxcy4cgItxcY8UwYsUH1th3tDlvCpe_s9DFi63MePXc7BSKlMmzxvs-6KtMYQS5Ak='
 
-CONTROL_BOT_TOKEN = os.getenv("CONTROL_BOT_TOKEN", "8904895394:AAGM0yqOQVQwaNmMqldk5Sb_TL0R882m7EI")
-TARGET_BOT_TOKEN  = os.getenv("TARGET_BOT_TOKEN",  "9166293038:AAGI2NwTXVwTX-7Ndu7dQCOtHTzkLxabd4M")
+CONTROL_BOT_TOKEN = '8904895394:AAH6rz5AJVIwWIPYMKnIrQkVAf81mSTO6cY'
+CHECKER_BOT_ID = 8872438487
 
-SOURCE_CHANNEL_USERNAME = os.getenv("SOURCE_CHANNEL_USERNAME", "MeowLeakRepost")
-SOURCE_CHANNEL_ID       = int(os.getenv("SOURCE_CHANNEL_ID", "4477855734"))
+# Time window for "latest" files (in minutes)
+# If you want it to catch files uploaded within the last X minutes.
+TIME_WINDOW_MINUTES = 60
 
-MAX_SIZE_BYTES = 50 * 1024 * 1024
-POLL_INTERVAL  = 10
-STATE_FILE     = Path(os.getenv("STATE_FILE", "./state.json"))
+# State control
+forwarding_enabled = True
+STATE_START_TIME = datetime.now()
 
-# ================================================================
-# LOGGING
-# ================================================================
+# ========== DATABASE ==========
+DB_PATH = Path('forwarded.db')
+conn = sqlite3.connect(DB_PATH)
+c = conn.cursor()
+c.execute('CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, time TEXT, filename TEXT, size INTEGER)')
+conn.commit()
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)-7s | %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
-log = logging.getLogger("forwarder")
+def is_forwarded(file_id):
+    c.execute('SELECT 1 FROM files WHERE id = ?', (file_id,))
+    return c.fetchone() is not None
 
-# ================================================================
-# STATE
-# ================================================================
+def mark_forwarded(file_id, filename, size):
+    c.execute('INSERT OR IGNORE INTO files (id, time, filename, size) VALUES (?, ?, ?, ?)', 
+              (file_id, datetime.now().isoformat(), filename, size))
+    conn.commit()
 
-DEFAULT_STATE = {
-    "forwarding_enabled": True,
-    "seen_file_ids": [],
-    "forwarded_count": 0,
-    "last_forward_ts": None,
-    "last_forward_name": None,
-    "last_forward_size": None,
-    "started_at": datetime.now(timezone.utc).isoformat(),
-}
+def get_stats():
+    count = c.execute('SELECT COUNT(*) FROM files').fetchone()[0]
+    last = c.execute('SELECT filename, time, size FROM files ORDER BY time DESC LIMIT 1').fetchone()
+    return count, last
 
-def load_state() -> dict:
-    if STATE_FILE.exists():
-        try:
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            for k, v in DEFAULT_STATE.items():
-                data.setdefault(k, v)
-            return data
-        except Exception as e:
-            log.warning(f"state load failed: {e}")
-    return dict(DEFAULT_STATE)
-
-def save_state(state: dict) -> None:
-    try:
-            STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    except Exception as e:
-        log.warning(f"state save failed: {e}")
-
-STATE = load_state()
-
-def mark_seen(file_id: str) -> None:
-    STATE["seen_file_ids"].append(file_id)
-    if len(STATE["seen_file_ids"]) > 20000:
-        STATE["seen_file_ids"] = STATE["seen_file_ids"][-20000:]
-    save_state(STATE)
-
-def is_seen(file_id: str) -> bool:
-    return file_id in STATE["seen_file_ids"]
-
-# ================================================================
-# HELPERS
-# ================================================================
-
-TXT_NAME_RE = re.compile(r"\.txt$", re.IGNORECASE)
-TXT_MIME_RE = re.compile(r"text/plain", re.IGNORECASE)
-
-def file_meta_from_message(msg) -> dict | None:
-    media = msg.media
-    if media is None:
-        return None
-
-    if isinstance(media, MessageMediaDocument) and media.document:
-        doc = media.document
-        file_name = ""
-        for attr in doc.attributes:
-            if isinstance(attr, DocumentAttributeFilename):
-                file_name = attr.file_name or ""
-                break
-        
-        mime = getattr(doc, "mime_type", "") or ""
-        is_txt = bool(TXT_NAME_RE.search(file_name)) or bool(TXT_MIME_RE.search(mime))
-
-        return {
-            "kind": "document",
-            "file_id": str(doc.id),
-            "file_name": file_name or "(no name)",
-            "file_size": doc.size or 0,
-            "mime": mime,
-            "is_txt": is_txt,
-            "is_under_50mb": (doc.size or 0) <= MAX_SIZE_BYTES,
-        }
-
-    if isinstance(media, MessageMediaPhoto):
-        return {"kind": "photo", "file_id": None, "file_name": "photo", "mime": "image/jpeg"}
+# ========== MAIN ==========
+async def main():
+    print("\n📡 Connecting with session...", flush=True)
     
-    mime = getattr(media, "mime_type", "unknown")
-    return {"kind": type(media).__name__, "file_id": None, "file_name": "unknown_media", "mime": mime}
-
-def human_size(n) -> str:
-    if n is None:
-        return "-"
-    n = float(n)
-    for unit in ("B", "KB", "MB", "GB"):
-        if n < 1024:
-            return f"{n:.1f}{unit}"
-        n /= 1024
-    return f"{n:.1f}TB"
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-# ================================================================
-# CLIENTS
-# ================================================================
-
-user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-bot_client  = TelegramClient("control_bot_session", API_ID, API_HASH)
-
-SOURCE_ENTITY     = None
-TARGET_BOT_ENTITY = None
-TARGET_BOT_USERNAME = ""
-
-# ================================================================
-# RESOLVE
-# ================================================================
-
-async def resolve_source(client) -> None:
-    global SOURCE_ENTITY
+    user = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+    
     try:
-        # Force resolve EXACTLY by username to avoid ID confusion
-        ent = await client.get_entity(SOURCE_CHANNEL_USERNAME)
-        SOURCE_ENTITY = ent
-        log.info(f"!!! WATCHING CHANNEL: '{getattr(ent,'title','?')}' @{SOURCE_CHANNEL_USERNAME} raw_id={ent.id} !!!")
+        await user.start()
     except Exception as e:
-        log.error(f"FATAL: Could not resolve @{SOURCE_CHANNEL_USERNAME}. Are you sure your account is in it? {e}")
-        sys.exit(1)
-
-async def get_target_bot_identity():
-    tmp = TelegramClient(StringSession(), API_ID, API_HASH)
-    await tmp.start(bot_token=TARGET_BOT_TOKEN)
-    me = await tmp.get_me()
-    await tmp.disconnect()
-    return me
-
-async def resolve_target_bot(client) -> None:
-    global TARGET_BOT_ENTITY, TARGET_BOT_USERNAME
-    me = await get_target_bot_identity()
-    true_id   = me.id
-    TARGET_BOT_USERNAME = me.username or ""
-    log.info(f"TARGET BOT: @{TARGET_BOT_USERNAME} id={true_id}")
-
+        print(f"❌ Connection failed: {e}", flush=True)
+        return
+    
+    me = await user.get_me()
+    print(f"✅ Userbot logged in: {me.first_name} [ID: {me.id}]", flush=True)
+    
+    print("🤖 Connecting control bot...", flush=True)
+    control = TelegramClient('control', API_ID, API_HASH)
+    await control.start(bot_token=CONTROL_BOT_TOKEN)
+    bot_me = await control.get_me()
+    print(f"✅ Control bot connected: @{bot_me.username}", flush=True)
+    
+    # Ensure we have the checker bot entity resolved
     try:
-        await client.send_message(true_id, "/start")
-        await asyncio.sleep(1)
-    except: pass
+        checker_entity = await user.get_input_entity(CHECKER_BOT_ID)
+        print(f"🎯 Checker bot resolved: ID {CHECKER_BOT_ID}", flush=True)
+    except Exception as e:
+        print(f"⚠️ Checker bot resolution failed: {e}", flush=True)
+        print("We'll try to resolve it dynamically during forwarding.", flush=True)
+        checker_entity = None
 
-    async for d in client.iter_dialogs():
-        if d.is_user and getattr(d.entity, "bot", False) and d.entity.id == true_id:
-            TARGET_BOT_ENTITY = d.entity
+    # ========== SCAN & FORWARD FUNCTION ==========
+    async def scan_and_forward(user_client):
+        if not forwarding_enabled:
             return
-    raise RuntimeError(f"Target bot @{TARGET_BOT_USERNAME} not in dialogs. Send it a /start manually.")
-
-# ================================================================
-# FORWARD
-# ================================================================
-
-async def forward_txt(msg, source_tag: str = "live") -> bool:
-    meta = file_meta_from_message(msg)
-    if not meta:
-        return False
-    if meta["kind"] != "document":
-        # We only log skips for documents to avoid spam, unless manual
-        if source_tag == "manual":
-            log.info(f"[{source_tag}] skip: {meta['kind']} (msg {msg.id})")
-        return False
-    if not meta["is_txt"]:
-        if source_tag == "manual":
-            log.info(f"[{source_tag}] skip: not .txt '{meta['file_name']}' mime={meta.get('mime','?')}")
-        return False
-    if not meta["is_under_50mb"]:
-        log.info(f"[{source_tag}] skip: >50MB '{meta['file_name']}'")
-        return False
-    if is_seen(meta["file_id"]):
-        log.info(f"[{source_tag}] skip: dup '{meta['file_name']}'")
-        return False
-
-    try:
-        await user_client.forward_messages(
-            entity=TARGET_BOT_ENTITY,
-            messages=msg.id,
-            from_peer=SOURCE_ENTITY,
-        )
-        mark_seen(meta["file_id"])
-        STATE["forwarded_count"] += 1
-        STATE["last_forward_ts"]   = now_iso()
-        STATE["last_forward_name"] = meta["file_name"]
-        STATE["last_forward_size"] = meta["file_size"]
-        save_state(STATE)
-        log.info(f"=============================================")
-        log.info(f"✅ [{source_tag}] SUCCESSFULLY FORWARDED: '{meta['file_name']}'")
-        log.info(f"=============================================")
-        return True
-    except FloodWaitError as e:
-        await asyncio.sleep(e.seconds)
-        return False
-    except Exception as e:
-        log.error(f"forward failed: {e}")
-        return False
-
-# ================================================================
-# LIVE HANDLER (LOGS EVERYTHING)
-# ================================================================
-
-@user_client.on(events.NewMessage())
-async def on_new_message(event):
-    try:
-        # 1. Log ANY incoming message globally to prove the userbot is alive
-        chat_name = "Unknown"
-        if event.is_channel: chat_name = f"Channel({event.chat_id})"
-        elif event.is_private: chat_name = f"Private({event.chat_id})"
-        elif event.is_group: chat_name = f"Group({event.chat_id})"
-        
-        # We only want to spam logs for the target channel to not flood
-        if event.chat_id == getattr(SOURCE_ENTITY, "id", None) or event.chat_id == -1000000000000 - getattr(SOURCE_ENTITY, "id", 0):
-            log.info(f"⚡ LIVE EVENT in WATCHED CHANNEL: type={type(event.message.media).__name__ if event.media else 'text'} (msg {event.message.id})")
-            if event.media:
-                await forward_txt(event.message, source_tag="live")
-    except Exception as e:
-        log.error(f"live handler error: {e}")
-
-# ================================================================
-# POLLER
-# ================================================================
-
-async def forward_loop() -> None:
-    log.info("polling loop active")
-    while True:
+            
+        print("🔍 Scanning dialogs...", flush=True)
         try:
-            if STATE["forwarding_enabled"] and SOURCE_ENTITY:
-                # Fetch 10 most recent
-                async for msg in user_client.iter_messages(SOURCE_ENTITY, limit=10):
-                    if msg.media:
-                        await forward_txt(msg, source_tag="poll")
+            dialogs = await user_client.get_dialogs()
+            # We only look at channels and groups (not private chats)
+            channels = [d for d in dialogs if d.is_channel or d.is_group]
+            
+            since = datetime.now() - timedelta(minutes=TIME_WINDOW_MINUTES)
+            
+            for dialog in channels:
+                try:
+                    count = 0
+                    
+                    # Fetch recent messages
+                    async for msg in user_client.iter_messages(dialog.entity, limit=50, offset_date=since):
+                        if not msg.document:
+                            continue
+                        
+                        mime = msg.document.mime_type or ''
+                        # Check for txt by MIME or extension
+                        is_txt = mime.endswith('txt') or mime.endswith('plain')
+                        if not is_txt:
+                            continue
+                        
+                        if msg.document.size > 50 * 1024 * 1024:
+                            continue
+                        
+                        file_name = None
+                        for attr in msg.document.attributes:
+                            if isinstance(attr, DocumentAttributeFilename):
+                                file_name = attr.file_name
+                                break
+                        if not file_name:
+                            # Fallback if no filename attribute
+                            file_name = f"file_{msg.id}.txt"
+                        
+                        file_id = f"{dialog.id}_{msg.id}_{file_name}"
+                        
+                        if is_forwarded(file_id):
+                            continue
+                        
+                        count += 1
+                        print(f"📄 Found: {file_name} ({msg.document.size/1024:.1f}KB) from {dialog.name}", flush=True)
+                        
+                        try:
+                            target = checker_entity or await user_client.get_input_entity(CHECKER_BOT_ID)
+                            await user_client.forward_messages(target, messages=[msg.id], from_peer=dialog.entity)
+                            mark_forwarded(file_id, file_name, msg.document.size)
+                            print(f"✅ Forwarded: {file_name}", flush=True)
+                        except Exception as e:
+                            print(f"❌ Forward failed: {e}", flush=True)
+                        
+                        await asyncio.sleep(random.uniform(0.5, 1.5))
+                    
+                    if count > 0:
+                        print(f"📤 Forwarded {count} files from {dialog.name}", flush=True)
+                        
+                except FloodWaitError as e:
+                    print(f"⏳ Flood wait: {e.seconds}s", flush=True)
+                    await asyncio.sleep(e.seconds + 1)
+                except Exception as e:
+                    print(f"❌ Error on {dialog.name}: {e}", flush=True)
+                    
         except Exception as e:
-            log.error(f"poll error: {e}")
-        await asyncio.sleep(POLL_INTERVAL)
+            print(f"💥 Scan error: {e}", flush=True)
 
-# ================================================================
-# CONTROL BOT
-# ================================================================
+    # ========== SCANNER LOOP ==========
+    async def scanner_loop():
+        print("🔄 Scanner loop started", flush=True)
+        while True:
+            try:
+                await scan_and_forward(user)
+                delay = random.randint(5, 10)
+                await asyncio.sleep(delay)
+            except Exception as e:
+                print(f"💥 Scanner loop error: {e}", flush=True)
+                await asyncio.sleep(10)
 
-AUTHORIZED_IDS = set()
-
-def authorized(user_id: int) -> bool:
-    if not AUTHORIZED_IDS: return True
-    return user_id in AUTHORIZED_IDS
-
-@bot_client.on(events.NewMessage(pattern=r"^/(\w+)"))
-async def on_command(event):
-    try:
-        if not authorized(event.sender_id):
+    # ========== COMMAND HANDLER ==========
+    @control.on(events.NewMessage)
+    async def handle_commands(event):
+        global forwarding_enabled
+        text = event.raw_text or ""
+        if not text.startswith("/"):
             return
-        cmd = event.pattern_match.group(1).lower()
-
-        if cmd == "help":
-            await event.reply("Commands: /status /on /off /stats /last /rescan /purge /sendtest /debug")
+            
+        cmd = text.split()[0].lower()
         
-        elif cmd == "status":
+        if cmd == '/status':
+            count, last = get_stats()
+            status = "ON" if forwarding_enabled else "OFF"
             await event.reply(
                 f"**STATUS**\n"
-                f"forwarding: {'ON' if STATE['forwarding_enabled'] else 'OFF'}\n"
-                f"source: {getattr(SOURCE_ENTITY,'title','?')}\n"
-                f"target: @{TARGET_BOT_USERNAME}\n"
-                f"seen files: {len(STATE['seen_file_ids'])}\n"
-                f"uptime: {STATE['started_at']}\n"
+                f"Forwarding: **{status}**\n"
+                f"Total forwarded: {count}\n"
+                f"Last file: {last[0] if last else 'None'}\n"
+                f"Uptime since: {STATE_START_TIME.strftime('%Y-%m-%d %H:%M')}\n"
+                f"Checker ID: `{CHECKER_BOT_ID}`"
             )
         
-        elif cmd == "on":
-            STATE["forwarding_enabled"] = True
-            save_state(STATE)
-            await event.reply("ON")
+        elif cmd == '/on':
+            forwarding_enabled = True
+            await event.reply("🟢 Forwarding **ON**")
             
-        elif cmd == "off":
-            STATE["forwarding_enabled"] = False
-            save_state(STATE)
-            await event.reply("OFF")
+        elif cmd == '/off':
+            forwarding_enabled = False
+            await event.reply("🔴 Forwarding **OFF**")
         
-        elif cmd == "sendtest":
-            await event.reply("uploading test file to source channel...")
-            try:
-                # Create a dummy txt
-                with open("test.txt", "w") as f:
-                    f.write("This is a test file generated by the bot.")
-                
-                # Upload to source
-                msg = await user_client.send_file(
-                    SOURCE_ENTITY, 
-                    "test.txt", 
-                    caption="Bot Test File"
-                )
-                await event.reply("Test file uploaded to channel. Watch logs.")
-                # Give it a second, then try to forward
-                await asyncio.sleep(2)
-                await forward_txt(msg, source_tag="manual_test")
-                
-                os.remove("test.txt")
-            except Exception as e:
-                await event.reply(f"Test failed: {e}")
-
-        elif cmd == "rescan":
-            await event.reply("rescanning last 50 messages…")
-            try:
-                async for msg in user_client.iter_messages(SOURCE_ENTITY, limit=50):
-                    if msg.media:
-                        await forward_txt(msg, source_tag="manual")
-                await event.reply("rescan done")
-            except Exception as e:
-                await event.reply(f"rescan failed: {e}")
-                
-        elif cmd == "purge":
-            STATE["seen_file_ids"] = []
-            save_state(STATE)
-            await event.reply("dedupe list cleared")
+        elif cmd == '/stats':
+            count, last = get_stats()
+            await event.reply(
+                f"**STATS**\n"
+                f"Total: {count} files\n"
+                f"Last: {last[0] if last else 'None'}\n"
+                f"Size: {last[2]/1024:.1f}KB" if last else ""
+            )
             
-        elif cmd == "debug":
-            await event.reply("scanning…")
-            lines = []
-            async for msg in user_client.iter_messages(SOURCE_ENTITY, limit=10):
-                meta = file_meta_from_message(msg)
-                if not meta:
-                    lines.append(f"msg {msg.id}: no media")
-                elif meta["kind"] != "document":
-                    lines.append(f"msg {msg.id}: {meta['kind']}")
-                else:
-                    tag = "OK" if (meta['is_txt'] and meta['is_under_50mb']) else "SKIP"
-                    lines.append(f"msg {msg.id}: {meta['kind']} '{meta['file_name']}' ({meta['mime']}) -> {tag}")
-            await event.reply(f"```\n" + "\n".join(lines) + "\n```")
+        elif cmd == '/last':
+            count, last = get_stats()
+            if last:
+                await event.reply(f"Last: `{last[0]}`\nTime: {last[1]}\nSize: {last[2]/1024:.1f}KB")
+            else:
+                await event.reply("No files forwarded yet.")
+        
+        elif cmd == '/scan':
+            await event.reply("🔍 Forcing manual scan...")
+            await scan_and_forward(user)
+            await event.reply("✅ Manual scan complete")
             
-    except Exception as e:
-        log.error(f"command error: {e}")
+        elif cmd == '/purge':
+            c.execute('DELETE FROM files')
+            conn.commit()
+            await event.reply("🗑️ Dedupe database cleared.")
+            
+        elif cmd == '/help':
+            await event.reply(
+                "**CONTROL PANEL**\n"
+                "/status — current state\n"
+                "/on — enable auto-forwarding\n"
+                "/off — disable auto-forwarding\n"
+                "/scan — trigger manual scan\n"
+                "/stats — counters\n"
+                "/last — last forwarded file\n"
+                "/purge — clear dedupe database\n"
+                "/help — this menu"
+            )
+        else:
+            await event.reply("Unknown command — /help")
 
-# ================================================================
-# STARTUP
-# ================================================================
+    # ========== START ==========
+    print("\n" + "=" * 50, flush=True)
+    print("✅ ALL SYSTEMS READY", flush=True)
+    print(f"📤 Target Checker ID: {CHECKER_BOT_ID}", flush=True)
+    print(f"🎯 Control Bot: @{bot_me.username}", flush=True)
+    print("=" * 50, flush=True)
+    
+    asyncio.create_task(scanner_loop())
+    
+    print("🎧 Listening for commands...", flush=True)
+    await control.run_until_disconnected()
 
-async def startup():
-    log.info("starting userbot…")
-    await user_client.start()
-    me = await user_client.get_me()
-    log.info(f"userbot logged in: {me.first_name} id={me.id}")
-    AUTHORIZED_IDS.add(me.id)
-
-    await resolve_source(user_client)
-    await resolve_target_bot(user_client)
-
-    log.info("starting control bot…")
-    await bot_client.start(bot_token=CONTROL_BOT_TOKEN)
-    log.info(f"control bot online")
-
-async def main():
-    await startup()
-    loop_task = asyncio.create_task(forward_loop())
-    log.info("running")
-    await asyncio.gather(
-        user_client.run_until_disconnected(),
-        bot_client.run_until_disconnected(),
-        loop_task,
-    )
-
-if __name__ == "__main__":
+# ========== RUN ==========
+if __name__ == '__main__':
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        pass
+        print("\n🛑 Stopped", flush=True)
+    except Exception as e:
+        print(f"💀 Fatal: {e}", flush=True)
+        import traceback
+        traceback.print_exc()
