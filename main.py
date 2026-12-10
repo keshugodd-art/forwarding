@@ -1,265 +1,306 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TELEGRAM FORWARDER - FINAL DEPLOYMENT
+TELEGRAM FORWARDER - FINAL LOCKED BUILD
 """
 
-import sys
-import os
 import asyncio
-import sqlite3
-import random
+import json
 import logging
-from datetime import datetime, timedelta
+import os
+import re
+import signal
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
-sys.stdout.reconfigure(line_buffering=True)
-sys.stderr.reconfigure(line_buffering=True)
-
-# ========== INSTALL TELETHON ==========
-try:
-    from telethon import TelegramClient, events
-    from telethon.sessions import StringSession
-    from telethon.tl.types import DocumentAttributeFilename
-    from telethon.errors import FloodWaitError
-except ImportError:
-    import subprocess
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "telethon", "--quiet"])
-    from telethon import TelegramClient, events
-    from telethon.sessions import StringSession
-    from telethon.tl.types import DocumentAttributeFilename
-    from telethon.errors import FloodWaitError
-
-# ========== CONFIG ==========
-# If Railway has env vars set, they will override these.
-# Delete Railway env vars to use these exact ones.
-API_ID = int(os.getenv("API_ID", "2040"))
-API_HASH = os.getenv("API_HASH", "b18441a1ff607e10a989891a5462e627")
-SESSION_STRING = os.getenv(
-    "SESSION_STRING", 
-    "1BVtsOJYBu5e3_w2tzyQKDivSrxpr_tl4EdFbl4aYy2Y6JNdha62NHJrXi4K5VjSR3wEte_bKK67XIuAIckXGN4z3KtFPlXcr3cX0-AHSYyCixqz7P7uNw2Tmil4keLyVSkgDHFr7rQDxuGol9K2AYUyMDjRvCAaWIZTJQ_1t4Jlcn1pJGDfcS2fcpNTpGrsURCPHGSIs61RsO8JvFb2u3xty_-qoqtSkBnTq6Dc0bWM60FzT4Vg1UsdfgoLEqjaENqqRaDk0QB07v6yEPNA49BB1UP6Bm1hxcy4cgItxcY8UwYsUH1th3tDlvCpe_s9DFi63MePXc7BSKlMmzxvs-6KtMYQS5Ak="
+from telethon import TelegramClient, events
+from telethon.sessions import StringSession
+from telethon.tl.types import (
+    MessageMediaDocument, MessageMediaPhoto, DocumentAttributeFilename,
 )
-CONTROL_BOT_TOKEN = os.getenv("CONTROL_BOT_TOKEN", "8904895394:AAH6rz5AJVIwWIPYMKnIrQkVAf81mSTO6cY")
-CHECKER_BOT_ID = int(os.getenv("CHECKER_BOT_ID", "8872438487"))
+from telethon.errors import FloodWaitError, RPCError
+from telethon.utils import get_peer_id
 
-TIME_WINDOW_MINUTES = 60
+# ================================================================
+# CONFIG - EXACT FROM PROMPT 1
+# ================================================================
 
-forwarding_enabled = True
-STATE_START_TIME = datetime.now()
+API_ID   = 37897922
+API_HASH = '6761ebe743a7389115a99af249cbbae6'
 
-# ========== DATABASE ==========
-DB_PATH = Path('forwarded.db')
-conn = sqlite3.connect(DB_PATH)
-c = conn.cursor()
-c.execute('CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, time TEXT, filename TEXT, size INTEGER)')
-conn.commit()
+SESSION_STRING = '1BVtsOJYBuxd0PJ6fyF6zsCyM-coXv0N5PY7yIINvv6EvahJsfeBGgIYWQ-cHrhu9A1txsqJcCRgm4WosrB9fHzRfY2geo5D_7-G8BJBEdqka4YqnKXxpabj4HeGjnbRtiQshucIV6yeFjN_lK0Kr2iOByPc0BRNz1FdLRpXbAG_10cau1o11BRQpneGYsrvY9r6-O8q3So7MOIqh-fzJ47-QR7oaRZ3o8yB2ShFXo7mG0Bmv1eIqbMGODgvYZYqCJD55vDyuAEckWZLkNrl0mohBRe5uyLxMDc5NfRdoR-y9lEVoysT2PP0RRsoQf53qIAuCSTgJaH1c6dPK-OOxr3fZ9o4s1t8='
 
-def is_forwarded(file_id):
-    c.execute('SELECT 1 FROM files WHERE id = ?', (file_id,))
-    return c.fetchone() is not None
+CONTROL_BOT_TOKEN = '8904895394:AAGM0yqOQVQwaNmMqldk5Sb_TL0R882m7EI'
+TARGET_BOT_ID     = 9166293038
 
-def mark_forwarded(file_id, filename, size):
-    c.execute('INSERT OR IGNORE INTO files (id, time, filename, size) VALUES (?, ?, ?, ?)', 
-              (file_id, datetime.now().isoformat(), filename, size))
-    conn.commit()
+SOURCE_CHANNEL_USERNAME = 'MeowLeakRepost'
 
-def get_stats():
-    count = c.execute('SELECT COUNT(*) FROM files').fetchone()[0]
-    last = c.execute('SELECT filename, time, size FROM files ORDER BY time DESC LIMIT 1').fetchone()
-    return count, last
+MAX_SIZE_BYTES = 50 * 1024 * 1024
+POLL_INTERVAL  = 10
+STATE_FILE     = Path('./state.json')
 
-# ========== MAIN ==========
-async def main():
-    print("\n📡 Connecting with session...", flush=True)
-    
-    user = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-    
-    try:
-        await user.start()
-    except Exception as e:
-        print(f"❌ Connection failed: {e}", flush=True)
-        return
-    
-    me = await user.get_me()
-    print(f"✅ Userbot logged in: {me.first_name} [ID: {me.id}]", flush=True)
-    
-    print("🤖 Connecting control bot...", flush=True)
-    control = TelegramClient('control', API_ID, API_HASH)
-    await control.start(bot_token=CONTROL_BOT_TOKEN)
-    bot_me = await control.get_me()
-    print(f"✅ Control bot connected: @{bot_me.username}", flush=True)
-    
-    try:
-        checker_entity = await user.get_input_entity(CHECKER_BOT_ID)
-        print(f"🎯 Checker bot resolved: ID {CHECKER_BOT_ID}", flush=True)
-    except Exception as e:
-        print(f"⚠️ Checker bot resolution failed: {e}", flush=True)
-        checker_entity = None
+# ================================================================
+# LOGGING
+# ================================================================
 
-    # ========== SCAN & FORWARD ==========
-    async def scan_and_forward(user_client):
-        if not forwarding_enabled:
-            return
-            
-        print("🔍 Scanning dialogs...", flush=True)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+log = logging.getLogger("forwarder")
+
+# ================================================================
+# STATE (Deduplication)
+# ================================================================
+
+DEFAULT_STATE = {
+    "forwarding_enabled": True,
+    "seen_file_ids": [],
+    "forwarded_count": 0,
+    "last_forward_ts": None,
+    "last_forward_name": None,
+    "started_at": datetime.now(timezone.utc).isoformat(),
+}
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
         try:
-            dialogs = await user_client.get_dialogs()
-            channels = [d for d in dialogs if d.is_channel or d.is_group]
-            
-            since = datetime.now() - timedelta(minutes=TIME_WINDOW_MINUTES)
-            
-            for dialog in channels:
-                try:
-                    count = 0
-                    
-                    async for msg in user_client.iter_messages(dialog.entity, limit=50, offset_date=since):
-                        if not msg.document:
-                            continue
-                        
-                        mime = msg.document.mime_type or ''
-                        is_txt = mime.endswith('txt') or mime.endswith('plain')
-                        if not is_txt:
-                            continue
-                        
-                        if msg.document.size > 50 * 1024 * 1024:
-                            continue
-                        
-                        file_name = None
-                        for attr in msg.document.attributes:
-                            if isinstance(attr, DocumentAttributeFilename):
-                                file_name = attr.file_name
-                                break
-                        if not file_name:
-                            file_name = f"file_{msg.id}.txt"
-                        
-                        file_id = f"{dialog.id}_{msg.id}_{file_name}"
-                        
-                        if is_forwarded(file_id):
-                            continue
-                        
-                        count += 1
-                        print(f"📄 Found: {file_name} ({msg.document.size/1024:.1f}KB) from {dialog.name}", flush=True)
-                        
-                        try:
-                            target = checker_entity or await user_client.get_input_entity(CHECKER_BOT_ID)
-                            await user_client.forward_messages(target, messages=[msg.id], from_peer=dialog.entity)
-                            mark_forwarded(file_id, file_name, msg.document.size)
-                            print(f"✅ Forwarded: {file_name}", flush=True)
-                        except Exception as e:
-                            print(f"❌ Forward failed: {e}", flush=True)
-                        
-                        await asyncio.sleep(random.uniform(0.5, 1.5))
-                    
-                    if count > 0:
-                        print(f"📤 Forwarded {count} files from {dialog.name}", flush=True)
-                        
-                except FloodWaitError as e:
-                    print(f"⏳ Flood wait: {e.seconds}s", flush=True)
-                    await asyncio.sleep(e.seconds + 1)
-                except Exception as e:
-                    print(f"❌ Error on {dialog.name}: {e}", flush=True)
-                    
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            for k, v in DEFAULT_STATE.items():
+                data.setdefault(k, v)
+            return data
         except Exception as e:
-            print(f"💥 Scan error: {e}", flush=True)
+            log.warning(f"State load failed: {e}")
+    return dict(DEFAULT_STATE)
 
-    # ========== LOOP ==========
-    async def scanner_loop():
-        print("🔄 Scanner loop started", flush=True)
-        while True:
-            try:
-                await scan_and_forward(user)
-                delay = random.randint(5, 10)
-                await asyncio.sleep(delay)
-            except Exception as e:
-                print(f"💥 Scanner loop error: {e}", flush=True)
-                await asyncio.sleep(10)
+def save_state(state: dict) -> None:
+    try:
+        STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        log.warning(f"State save failed: {e}")
 
-    # ========== COMMANDS ==========
-    @control.on(events.NewMessage)
-    async def handle_commands(event):
-        global forwarding_enabled
-        text = event.raw_text or ""
-        if not text.startswith("/"):
-            return
-            
-        cmd = text.split()[0].lower()
+STATE = load_state()
+
+def mark_seen(file_id: str) -> None:
+    STATE["seen_file_ids"].append(file_id)
+    if len(STATE["seen_file_ids"]) > 10000:
+        STATE["seen_file_ids"] = STATE["seen_file_ids"][-10000:]
+    save_state(STATE)
+
+def is_seen(file_id: str) -> bool:
+    return file_id in STATE["seen_file_ids"]
+
+# ================================================================
+# FILE FILTERING
+# ================================================================
+
+def is_valid_txt(msg) -> bool:
+    """Checks if message is a .txt file and under 50MB."""
+    if not isinstance(msg.media, MessageMediaDocument) or not msg.media.document:
+        return False
+    
+    doc = msg.media.document
+    
+    # 1. Check size limit (< 50MB)
+    if doc.size > MAX_SIZE_BYTES:
+        return False
         
-        if cmd == '/status':
-            count, last = get_stats()
-            status = "ON" if forwarding_enabled else "OFF"
+    # 2. Check extension and mime type
+    file_name = ""
+    for attr in doc.attributes:
+        if isinstance(attr, DocumentAttributeFilename):
+            file_name = attr.file_name or ""
+            break
+            
+    mime = getattr(doc, "mime_type", "") or ""
+    
+    # Must end with .txt OR be text/plain
+    if not (file_name.lower().endswith(".txt") or mime == "text/plain"):
+        return False
+        
+    return True
+
+# ================================================================
+# CLIENTS
+# ================================================================
+
+user_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+bot_client  = TelegramClient("control_bot_session", API_ID, API_HASH)
+
+SOURCE_ENTITY = None
+TARGET_ENTITY = None
+
+# ================================================================
+# FORWARD FUNCTION
+# ================================================================
+
+async def forward_txt(msg, tag="live"):
+    if not STATE["forwarding_enabled"]:
+        return
+        
+    if not is_valid_txt(msg):
+        return
+        
+    doc = msg.media.document
+    file_id = str(doc.id)
+    
+    if is_seen(file_id):
+        log.info(f"[{tag}] Skip: Already forwarded (ID: {file_id})")
+        return
+
+    try:
+        await user_client.forward_messages(
+            entity=TARGET_ENTITY,
+            messages=msg.id,
+            from_peer=SOURCE_ENTITY
+        )
+        
+        mark_seen(file_id)
+        STATE["forwarded_count"] += 1
+        STATE["last_forward_ts"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        
+        # Get filename for state
+        fname = "unknown.txt"
+        for attr in doc.attributes:
+            if isinstance(attr, DocumentAttributeFilename):
+                fname = attr.file_name
+                break
+        STATE["last_forward_name"] = fname
+        
+        save_state(STATE)
+        log.info(f"✅ [{tag}] FORWARDED: {fname} ({doc.size/1024:.1f}KB)")
+        
+    except FloodWaitError as e:
+        log.warning(f"FloodWait: Sleeping {e.seconds}s")
+        await asyncio.sleep(e.seconds)
+    except Exception as e:
+        log.error(f"❌ Forward failed: {e}")
+
+# ================================================================
+# LIVE HANDLER & POLLER
+# ================================================================
+
+@user_client.on(events.NewMessage(chats=SOURCE_CHANNEL_USERNAME))
+async def on_new_message(event):
+    try:
+        if event.media:
+            await forward_txt(event.message, tag="live")
+    except Exception as e:
+        log.error(f"Live handler error: {e}")
+
+async def poll_loop():
+    log.info("Poller started")
+    while True:
+        try:
+            if STATE["forwarding_enabled"] and SOURCE_ENTITY:
+                async for msg in user_client.iter_messages(SOURCE_ENTITY, limit=20):
+                    if msg.media:
+                        await forward_txt(msg, tag="poll")
+        except Exception as e:
+            log.error(f"Poll error: {e}")
+        await asyncio.sleep(POLL_INTERVAL)
+
+# ================================================================
+# CONTROL BOT
+# ================================================================
+
+@bot_client.on(events.NewMessage(pattern=r"^/(\w+)"))
+async def on_command(event):
+    try:
+        cmd = event.pattern_match.group(1).lower()
+        
+        if cmd == "status":
+            status = "ON" if STATE["forwarding_enabled"] else "OFF"
             await event.reply(
                 f"**STATUS**\n"
                 f"Forwarding: **{status}**\n"
-                f"Total forwarded: {count}\n"
-                f"Last file: {last[0] if last else 'None'}\n"
-                f"Uptime since: {STATE_START_TIME.strftime('%Y-%m-%d %H:%M')}\n"
-                f"Checker ID: `{CHECKER_BOT_ID}`"
+                f"Source: @{SOURCE_CHANNEL_USERNAME}\n"
+                f"Target Bot ID: `{TARGET_BOT_ID}`\n"
+                f"Forwarded: {STATE['forwarded_count']} files\n"
+                f"Seen files: {len(STATE['seen_file_ids'])}\n"
+                f"Last File: {STATE['last_forward_name'] or 'None'}"
             )
-        
-        elif cmd == '/on':
-            forwarding_enabled = True
-            await event.reply("🟢 Forwarding **ON**")
-            
-        elif cmd == '/off':
-            forwarding_enabled = False
-            await event.reply("🔴 Forwarding **OFF**")
-        
-        elif cmd == '/stats':
-            count, last = get_stats()
-            msg = f"**STATS**\nTotal: {count} files"
-            if last:
-                msg += f"\nLast: {last[0]}\nSize: {last[2]/1024:.1f}KB"
-            await event.reply(msg)
-            
-        elif cmd == '/last':
-            count, last = get_stats()
-            if last:
-                await event.reply(f"Last: `{last[0]}`\nTime: {last[1]}\nSize: {last[2]/1024:.1f}KB")
-            else:
-                await event.reply("No files forwarded yet.")
-        
-        elif cmd == '/scan':
-            await event.reply("🔍 Forcing manual scan...")
-            await scan_and_forward(user)
-            await event.reply("✅ Manual scan complete")
-            
-        elif cmd == '/purge':
-            c.execute('DELETE FROM files')
-            conn.commit()
-            await event.reply("🗑️ Dedupe database cleared.")
-            
-        elif cmd == '/help':
-            await event.reply(
-                "**CONTROL PANEL**\n"
-                "/status — current state\n"
-                "/on — enable auto-forwarding\n"
-                "/off — disable auto-forwarding\n"
-                "/scan — trigger manual scan\n"
-                "/stats — counters\n"
-                "/last — last forwarded file\n"
-                "/purge — clear dedupe database\n"
-                "/help — this menu"
-            )
+        elif cmd == "on":
+            STATE["forwarding_enabled"] = True
+            save_state(STATE)
+            await event.reply("Forwarding **ON**")
+        elif cmd == "off":
+            STATE["forwarding_enabled"] = False
+            save_state(STATE)
+            await event.reply("Forwarding **OFF**")
+        elif cmd == "purge":
+            STATE["seen_file_ids"] = []
+            save_state(STATE)
+            await event.reply("Dedupe database cleared.")
+        elif cmd == "restart":
+            await event.reply("Bot is running continuously. No restart needed.")
+        elif cmd == "help":
+            await event.reply("Commands: /status /on /off /purge /restart /help")
+    except Exception as e:
+        log.error(f"Command error: {e}")
 
-    # ========== START ==========
-    print("\n" + "=" * 50, flush=True)
-    print("✅ ALL SYSTEMS READY", flush=True)
-    print(f"📤 Target Checker ID: {CHECKER_BOT_ID}", flush=True)
-    print(f"🎯 Control Bot: @{bot_me.username}", flush=True)
-    print("=" * 50, flush=True)
-    
-    asyncio.create_task(scanner_loop())
-    
-    print("🎧 Listening for commands...", flush=True)
-    await control.run_until_disconnected()
+# ================================================================
+# STARTUP
+# ================================================================
 
-# ========== RUN ==========
-if __name__ == '__main__':
+async def startup():
+    log.info("Starting userbot...")
+    await user_client.start()
+    me = await user_client.get_me()
+    log.info(f"Userbot logged in as: {me.first_name} (ID: {me.id})")
+
+    # Resolve Source Channel
+    global SOURCE_ENTITY
+    try:
+        SOURCE_ENTITY = await user_client.get_entity(SOURCE_CHANNEL_USERNAME)
+        log.info(f"Source resolved: '{SOURCE_ENTITY.title}' (@{SOURCE_CHANNEL_USERNAME})")
+    except Exception as e:
+        log.error(f"Failed to resolve source channel @{SOURCE_CHANNEL_USERNAME}: {e}")
+        sys.exit(1)
+
+    # Resolve Target Bot
+    global TARGET_ENTITY
+    try:
+        # Send /start to ensure dialog exists
+        await user_client.send_message(TARGET_BOT_ID, "/start")
+        await asyncio.sleep(1)
+        TARGET_ENTITY = await user_client.get_entity(TARGET_BOT_ID)
+        log.info(f"Target resolved: ID {TARGET_BOT_ID}")
+    except Exception as e:
+        log.error(f"Failed to resolve target bot {TARGET_BOT_ID}: {e}")
+        sys.exit(1)
+
+    # Start Control Bot
+    log.info("Starting control bot...")
+    await bot_client.start(bot_token=CONTROL_BOT_TOKEN)
+    bot_me = await bot_client.get_me()
+    log.info(f"Control bot online: @{bot_me.username}")
+
+    # Notify Operator
+    try:
+        await bot_client.send_message(
+            me.id,
+            f"**FORWARDER ONLINE**\nSource: @{SOURCE_CHANNEL_USERNAME}\nTarget: {TARGET_BOT_ID}\nStatus: {'ON' if STATE['forwarding_enabled'] else 'OFF'}"
+        )
+    except Exception:
+        pass
+
+async def main():
+    await startup()
+    loop_task = asyncio.create_task(poll_loop())
+    log.info("All systems running.")
+    await asyncio.gather(
+        user_client.run_until_disconnected(),
+        bot_client.run_until_disconnected(),
+        loop_task,
+    )
+
+if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\n🛑 Stopped", flush=True)
+        log.info("Shutting down.")
     except Exception as e:
-        print(f"💀 Fatal: {e}", flush=True)
-        import traceback
-        traceback.print_exc()
+        log.exception(f"Fatal error: {e}")
