@@ -2,7 +2,6 @@
 # -*- coding: utf-8 -*-
 """
 TELEGRAM FORWARDER - FINAL DEPLOYMENT
-Control panel + robust MIME-based scanner forwarding to CHECKER BOT ID.
 """
 
 import sys
@@ -32,19 +31,19 @@ except ImportError:
     from telethon.errors import FloodWaitError
 
 # ========== CONFIG ==========
-API_ID = 2040
-API_HASH = 'b18441a1ff607e10a989891a5462e627'
+# If Railway has env vars set, they will override these.
+# Delete Railway env vars to use these exact ones.
+API_ID = int(os.getenv("API_ID", "2040"))
+API_HASH = os.getenv("API_HASH", "b18441a1ff607e10a989891a5462e627")
+SESSION_STRING = os.getenv(
+    "SESSION_STRING", 
+    "1BVtsOJYBu5e3_w2tzyQKDivSrxpr_tl4EdFbl4aYy2Y6JNdha62NHJrXi4K5VjSR3wEte_bKK67XIuAIckXGN4z3KtFPlXcr3cX0-AHSYyCixqz7P7uNw2Tmil4keLyVSkgDHFr7rQDxuGol9K2AYUyMDjRvCAaWIZTJQ_1t4Jlcn1pJGDfcS2fcpNTpGrsURCPHGSIs61RsO8JvFb2u3xty_-qoqtSkBnTq6Dc0bWM60FzT4Vg1UsdfgoLEqjaENqqRaDk0QB07v6yEPNA49BB1UP6Bm1hxcy4cgItxcY8UwYsUH1th3tDlvCpe_s9DFi63MePXc7BSKlMmzxvs-6KtMYQS5Ak="
+)
+CONTROL_BOT_TOKEN = os.getenv("CONTROL_BOT_TOKEN", "8904895394:AAH6rz5AJVIwWIPYMKnIrQkVAf81mSTO6cY")
+CHECKER_BOT_ID = int(os.getenv("CHECKER_BOT_ID", "8872438487"))
 
-SESSION_STRING = '1BVtsOJYBu5e3_w2tzyQKDivSrxpr_tl4EdFbl4aYy2Y6JNdha62NHJrXi4K5VjSR3wEte_bKK67XIuAIckXGN4z3KtFPlXcr3cX0-AHSYyCixqz7P7uNw2Tmil4keLyVSkgDHFr7rQDxuGol9K2AYUyMDjRvCAaWIZTJQ_1t4Jlcn1pJGDfcS2fcpNTpGrsURCPHGSIs61RsO8JvFb2u3xty_-qoqtSkBnTq6Dc0bWM60FzT4Vg1UsdfgoLEqjaENqqRaDk0QB07v6yEPNA49BB1UP6Bm1hxcy4cgItxcY8UwYsUH1th3tDlvCpe_s9DFi63MePXc7BSKlMmzxvs-6KtMYQS5Ak='
-
-CONTROL_BOT_TOKEN = '8904895394:AAH6rz5AJVIwWIPYMKnIrQkVAf81mSTO6cY'
-CHECKER_BOT_ID = 8872438487
-
-# Time window for "latest" files (in minutes)
-# If you want it to catch files uploaded within the last X minutes.
 TIME_WINDOW_MINUTES = 60
 
-# State control
 forwarding_enabled = True
 STATE_START_TIME = datetime.now()
 
@@ -90,16 +89,14 @@ async def main():
     bot_me = await control.get_me()
     print(f"✅ Control bot connected: @{bot_me.username}", flush=True)
     
-    # Ensure we have the checker bot entity resolved
     try:
         checker_entity = await user.get_input_entity(CHECKER_BOT_ID)
         print(f"🎯 Checker bot resolved: ID {CHECKER_BOT_ID}", flush=True)
     except Exception as e:
         print(f"⚠️ Checker bot resolution failed: {e}", flush=True)
-        print("We'll try to resolve it dynamically during forwarding.", flush=True)
         checker_entity = None
 
-    # ========== SCAN & FORWARD FUNCTION ==========
+    # ========== SCAN & FORWARD ==========
     async def scan_and_forward(user_client):
         if not forwarding_enabled:
             return
@@ -107,7 +104,6 @@ async def main():
         print("🔍 Scanning dialogs...", flush=True)
         try:
             dialogs = await user_client.get_dialogs()
-            # We only look at channels and groups (not private chats)
             channels = [d for d in dialogs if d.is_channel or d.is_group]
             
             since = datetime.now() - timedelta(minutes=TIME_WINDOW_MINUTES)
@@ -116,13 +112,11 @@ async def main():
                 try:
                     count = 0
                     
-                    # Fetch recent messages
                     async for msg in user_client.iter_messages(dialog.entity, limit=50, offset_date=since):
                         if not msg.document:
                             continue
                         
                         mime = msg.document.mime_type or ''
-                        # Check for txt by MIME or extension
                         is_txt = mime.endswith('txt') or mime.endswith('plain')
                         if not is_txt:
                             continue
@@ -136,7 +130,6 @@ async def main():
                                 file_name = attr.file_name
                                 break
                         if not file_name:
-                            # Fallback if no filename attribute
                             file_name = f"file_{msg.id}.txt"
                         
                         file_id = f"{dialog.id}_{msg.id}_{file_name}"
@@ -169,7 +162,7 @@ async def main():
         except Exception as e:
             print(f"💥 Scan error: {e}", flush=True)
 
-    # ========== SCANNER LOOP ==========
+    # ========== LOOP ==========
     async def scanner_loop():
         print("🔄 Scanner loop started", flush=True)
         while True:
@@ -181,7 +174,7 @@ async def main():
                 print(f"💥 Scanner loop error: {e}", flush=True)
                 await asyncio.sleep(10)
 
-    # ========== COMMAND HANDLER ==========
+    # ========== COMMANDS ==========
     @control.on(events.NewMessage)
     async def handle_commands(event):
         global forwarding_enabled
@@ -213,12 +206,10 @@ async def main():
         
         elif cmd == '/stats':
             count, last = get_stats()
-            await event.reply(
-                f"**STATS**\n"
-                f"Total: {count} files\n"
-                f"Last: {last[0] if last else 'None'}\n"
-                f"Size: {last[2]/1024:.1f}KB" if last else ""
-            )
+            msg = f"**STATS**\nTotal: {count} files"
+            if last:
+                msg += f"\nLast: {last[0]}\nSize: {last[2]/1024:.1f}KB"
+            await event.reply(msg)
             
         elif cmd == '/last':
             count, last = get_stats()
@@ -249,8 +240,6 @@ async def main():
                 "/purge — clear dedupe database\n"
                 "/help — this menu"
             )
-        else:
-            await event.reply("Unknown command — /help")
 
     # ========== START ==========
     print("\n" + "=" * 50, flush=True)
